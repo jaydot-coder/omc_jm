@@ -21,13 +21,18 @@ vi.mock('../tmux-utils.js', () => ({
     resolveLaunchPolicy: vi.fn(),
     buildTmuxSessionName: vi.fn(() => 'test-session'),
     buildTmuxShellCommand: vi.fn((cmd, args) => `${cmd} ${args.join(' ')}`),
+    buildTmuxShellCommandWithEnv: vi.fn((cmd, args, envVars) => {
+        const envPart = Object.entries(envVars).map(([k, v]) => `${k}=${v}`).join(' ');
+        return envPart ? `${envPart} ${cmd} ${args.join(' ')}` : `${cmd} ${args.join(' ')}`;
+    }),
+    isNativeWindowsShell: vi.fn(() => false),
     wrapWithLoginShell: vi.fn((cmd) => cmd),
     quoteShellArg: vi.fn((s) => s),
     isClaudeAvailable: vi.fn(() => true),
     tmuxExec: vi.fn(),
 }));
 import { runClaude, launchCommand, extractNotifyFlag, extractOpenClawFlag, extractTelegramFlag, extractDiscordFlag, extractSlackFlag, extractWebhookFlag, normalizeClaudeLaunchArgs, isPrintMode, prepareOmcLaunchConfigDir, buildEnvExportPrefix, TMUX_ENV_FORWARD } from '../launch.js';
-import { resolveLaunchPolicy, buildTmuxShellCommand, wrapWithLoginShell, tmuxExec, } from '../tmux-utils.js';
+import { resolveLaunchPolicy, buildTmuxShellCommand, buildTmuxShellCommandWithEnv, isNativeWindowsShell, wrapWithLoginShell, tmuxExec, } from '../tmux-utils.js';
 // ---------------------------------------------------------------------------
 // extractNotifyFlag
 // ---------------------------------------------------------------------------
@@ -144,6 +149,18 @@ describe('runClaude — exit code propagation', () => {
             runClaude('/tmp', [], 'sid');
             expect(processExitSpy).not.toHaveBeenCalled();
         });
+        it('uses shell:true on win32 so claude.cmd can launch', () => {
+            const originalPlatform = process.platform;
+            Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+            execFileSync.mockReturnValue(Buffer.from(''));
+            runClaude('/tmp', ['--resume'], 'sid');
+            expect(vi.mocked(execFileSync)).toHaveBeenCalledWith('claude', ['--resume'], {
+                cwd: '/tmp',
+                stdio: 'inherit',
+                shell: true,
+            });
+            Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+        });
     });
     describe('inside-tmux policy', () => {
         beforeEach(() => {
@@ -164,6 +181,18 @@ describe('runClaude — exit code propagation', () => {
             execFileSync.mockImplementation(() => { throw err; });
             runClaude('/tmp', [], 'sid');
             expect(processExitSpy).toHaveBeenCalledWith(1);
+        });
+        it('uses shell:true on win32 so claude.cmd can launch inside tmux', () => {
+            const originalPlatform = process.platform;
+            Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+            execFileSync.mockReturnValue(Buffer.from(''));
+            runClaude('/tmp', ['--continue'], 'sid');
+            expect(vi.mocked(execFileSync)).toHaveBeenCalledWith('claude', ['--continue'], {
+                cwd: '/tmp',
+                stdio: 'inherit',
+                shell: true,
+            });
+            Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
         });
         it('exits with code 1 on ENOENT', () => {
             const err = Object.assign(new Error('Not found'), { code: 'ENOENT' });
@@ -964,6 +993,7 @@ describe('runClaude outside-tmux — env forwarding', () => {
     });
     it('injects CLAUDE_CONFIG_DIR export into the tmux shell command', () => {
         process.env.CLAUDE_CONFIG_DIR = '/custom/config';
+        vi.mocked(isNativeWindowsShell).mockReturnValue(false);
         runClaude('/tmp', [], 'sid');
         const wrapCall = vi.mocked(wrapWithLoginShell).mock.calls[0];
         expect(wrapCall).toBeDefined();
@@ -971,6 +1001,7 @@ describe('runClaude outside-tmux — env forwarding', () => {
     });
     it('places env exports before the sleep/claude command', () => {
         process.env.CLAUDE_CONFIG_DIR = '/custom/config';
+        vi.mocked(isNativeWindowsShell).mockReturnValue(false);
         runClaude('/tmp', [], 'sid');
         const cmdString = vi.mocked(wrapWithLoginShell).mock.calls[0][0];
         const exportIdx = cmdString.indexOf('export CLAUDE_CONFIG_DIR');
@@ -987,9 +1018,36 @@ describe('runClaude outside-tmux — env forwarding', () => {
         delete process.env.OMC_SLACK;
         delete process.env.OMC_WEBHOOK;
         delete process.env.OMC_PLUGIN_ROOT;
+        vi.mocked(isNativeWindowsShell).mockReturnValue(false);
         runClaude('/tmp', [], 'sid');
         const cmdString = vi.mocked(wrapWithLoginShell).mock.calls[0][0];
         expect(cmdString).not.toContain('export ');
+    });
+    it('passes a cmd-friendly raw command string into login-shell wrapping on native Windows', () => {
+        const originalPlatform = process.platform;
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        process.env.CLAUDE_CONFIG_DIR = 'C:\\Users\\bellman\\config dir';
+        vi.mocked(isNativeWindowsShell).mockReturnValue(true);
+        runClaude('/tmp', ['--print-system-prompt', 'hello world'], 'sid');
+        expect(vi.mocked(buildTmuxShellCommandWithEnv)).toHaveBeenCalledWith('claude', ['--print-system-prompt', 'hello world'], { CLAUDE_CONFIG_DIR: 'C:\\Users\\bellman\\config dir' });
+        const rawCommand = vi.mocked(wrapWithLoginShell).mock.calls[0][0];
+        expect(rawCommand).toContain('CLAUDE_CONFIG_DIR=C:\\Users\\bellman\\config dir');
+        expect(rawCommand).toContain('claude --print-system-prompt hello world');
+        expect(rawCommand).not.toContain('sleep 0.3');
+        expect(rawCommand).not.toContain('tcflush');
+        Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+    });
+    it('keeps POSIX preflight commands on MSYS2 Windows shells', () => {
+        const originalPlatform = process.platform;
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        process.env.CLAUDE_CONFIG_DIR = '/custom/config';
+        vi.mocked(isNativeWindowsShell).mockReturnValue(false);
+        runClaude('/tmp', ['--print-system-prompt', 'hello world'], 'sid');
+        const rawCommand = vi.mocked(wrapWithLoginShell).mock.calls[0][0];
+        expect(rawCommand).toContain('export CLAUDE_CONFIG_DIR=/custom/config');
+        expect(rawCommand).toContain('sleep 0.3');
+        expect(rawCommand).toContain("perl -e 'use POSIX;tcflush(0,TCIFLUSH)' 2>/dev/null;");
+        Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
     });
 });
 //# sourceMappingURL=launch.test.js.map

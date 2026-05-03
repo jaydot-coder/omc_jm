@@ -36,6 +36,17 @@ const TOKEN_REFRESH_URL_PATH = '/v1/oauth/token';
  * This is the production value; can be overridden via CLAUDE_CODE_OAUTH_CLIENT_ID env var.
  */
 const DEFAULT_OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+function isEnterpriseUsageContext(options) {
+    if (!options)
+        return true;
+    const subscriptionType = options.subscriptionType?.toLowerCase() ?? null;
+    const rateLimitTier = options.rateLimitTier ?? null;
+    if (subscriptionType == null && rateLimitTier == null)
+        return true;
+    return subscriptionType === 'enterprise' || /claude_zero/i.test(rateLimitTier ?? '');
+}
+// z.ai `unit` code for the weekly TOKENS_LIMIT bucket (observed, undocumented)
+const ZAI_UNIT_WEEK = 6;
 /**
  * Check if a URL points to z.ai (exact hostname match)
  */
@@ -294,6 +305,8 @@ function readKeychainCredential(serviceName, account) {
             expiresAt: creds.expiresAt,
             refreshToken: creds.refreshToken,
             source: 'keychain',
+            subscriptionType: creds.subscriptionType,
+            rateLimitTier: creds.rateLimitTier,
         };
     }
     catch {
@@ -348,6 +361,8 @@ function readFileCredentials() {
                 expiresAt: creds.expiresAt,
                 refreshToken: creds.refreshToken,
                 source: 'file',
+                subscriptionType: creds.subscriptionType,
+                rateLimitTier: creds.rateLimitTier,
             };
         }
     }
@@ -366,6 +381,22 @@ function getCredentials() {
         return keychainCreds;
     // Fall back to file
     return readFileCredentials();
+}
+/**
+ * Get subscription info from OAuth credentials.
+ * Returns subscriptionType and rateLimitTier (null when unavailable; never throws).
+ */
+export function getSubscriptionInfo() {
+    try {
+        const creds = getCredentials();
+        return {
+            subscriptionType: creds?.subscriptionType ?? null,
+            rateLimitTier: creds?.rateLimitTier ?? null,
+        };
+    }
+    catch {
+        return { subscriptionType: null, rateLimitTier: null };
+    }
 }
 /**
  * Validate credentials are not expired
@@ -611,11 +642,30 @@ function clamp(v) {
 /**
  * Parse API response into RateLimits
  */
-export function parseUsageResponse(response) {
+export function parseUsageResponse(response, options) {
     const fiveHour = response.five_hour?.utilization;
     const sevenDay = response.seven_day?.utilization;
-    // Need at least one valid value
-    if (fiveHour == null && sevenDay == null)
+    const sonnetSevenDay = response.seven_day_sonnet?.utilization;
+    const opusSevenDay = response.seven_day_opus?.utilization;
+    const extra = response.extra_usage;
+    const usedCredits = extra?.used_credits;
+    const extraCurrency = (extra?.currency ?? 'USD').toUpperCase();
+    const isEnterpriseContext = isEnterpriseUsageContext(options);
+    // used_credits are only usable when we know how to interpret the minor-unit digits;
+    // see the USD guards in the extra_usage branch below for rationale.
+    const hasUsableUsedCredits = usedCredits != null && extraCurrency === 'USD';
+    const hasUsableEnterprise = isEnterpriseContext && hasUsableUsedCredits;
+    const hasUsableUsdExtraUsage = extra?.limit_usd != null && extra.limit_usd > 0;
+    const hasUsableCreditExtraUsage = !isEnterpriseContext && hasUsableUsedCredits && extra?.monthly_limit != null && extra.monthly_limit > 0;
+    const hasUsableExtraUsage = hasUsableUsdExtraUsage || hasUsableCreditExtraUsage;
+    // Need at least one valid value. Model-specific weekly buckets are valid usage data
+    // even when generic subscription/window metadata is absent or nullish.
+    if (fiveHour == null &&
+        sevenDay == null &&
+        sonnetSevenDay == null &&
+        opusSevenDay == null &&
+        !hasUsableEnterprise &&
+        !hasUsableExtraUsage)
         return null;
     // Parse ISO 8601 date strings to Date objects
     const parseDate = (dateStr) => {
@@ -631,50 +681,86 @@ export function parseUsageResponse(response) {
     };
     // Per-model quotas are at the top level (flat structure)
     // e.g., response.seven_day_sonnet, response.seven_day_opus
-    const sonnetSevenDay = response.seven_day_sonnet?.utilization;
     const sonnetResetsAt = response.seven_day_sonnet?.resets_at;
     const result = {
         fiveHourPercent: clamp(fiveHour),
-        weeklyPercent: clamp(sevenDay),
         fiveHourResetsAt: parseDate(response.five_hour?.resets_at),
-        weeklyResetsAt: parseDate(response.seven_day?.resets_at),
     };
+    if (sevenDay != null) {
+        result.weeklyPercent = clamp(sevenDay);
+        result.weeklyResetsAt = parseDate(response.seven_day?.resets_at);
+    }
     // Add Sonnet-specific quota if available from API
     if (sonnetSevenDay != null) {
         result.sonnetWeeklyPercent = clamp(sonnetSevenDay);
         result.sonnetWeeklyResetsAt = parseDate(sonnetResetsAt);
     }
     // Add Opus-specific quota if available from API
-    const opusSevenDay = response.seven_day_opus?.utilization;
     const opusResetsAt = response.seven_day_opus?.resets_at;
     if (opusSevenDay != null) {
         result.opusWeeklyPercent = clamp(opusSevenDay);
         result.opusWeeklyResetsAt = parseDate(opusResetsAt);
     }
     // Add extra (metered) usage if available (Pro subscribers with extra usage allocation)
-    const extra = response.extra_usage;
-    if (extra != null && extra.limit_usd != null && extra.limit_usd > 0) {
-        const spentUsd = extra.spent_usd ?? 0;
-        result.extraUsageSpentUsd = spentUsd;
-        result.extraUsageLimitUsd = extra.limit_usd;
-        // Use API-provided utilization when available; fall back to spent/limit ratio
-        result.extraUsagePercent = extra.utilization != null
-            ? clamp(extra.utilization)
-            : clamp((spentUsd / extra.limit_usd) * 100);
-        result.extraUsageResetsAt = parseDate(extra.resets_at);
+    if (extra != null) {
+        // Enterprise path: used_credits (minor units) is present instead of spent_usd/limit_usd.
+        // Only USD is observed in practice; the /100 divisor below assumes 2-digit minor units.
+        // For any non-USD currency we refuse to guess the minor-unit digit count (JPY/KRW are
+        // 0-digit, TND/BHD are 3-digit per ISO 4217) and skip the enterprise fields — the
+        // renderer will then return null rather than display a wrong figure.
+        const currency = (extra.currency ?? 'USD').toUpperCase();
+        if (extra.used_credits != null && currency === 'USD' && isEnterpriseContext) {
+            result.enterpriseSpentUsd = extra.used_credits / 100;
+            result.enterpriseLimitUsd = extra.monthly_limit == null ? null : extra.monthly_limit / 100;
+            result.enterpriseCurrency = currency;
+            // Only compute utilization when there is a positive cap
+            if (extra.monthly_limit != null && extra.monthly_limit > 0) {
+                result.enterpriseUtilization = clamp((extra.used_credits / extra.monthly_limit) * 100);
+            }
+            // resets_at not provided in enterprise response — leave enterpriseResetsAt unset
+        }
+        else if (extra.used_credits != null && currency === 'USD' && !isEnterpriseContext && extra.monthly_limit != null && extra.monthly_limit > 0) {
+            // Max/Pro organization overage path: the API can use the enterprise-shaped
+            // used_credits/monthly_limit fields even though the account should still render
+            // normal token-window limits. Treat those minor-unit values as extra usage.
+            const spentUsd = extra.used_credits / 100;
+            result.extraUsageSpentUsd = spentUsd;
+            result.extraUsageLimitUsd = extra.monthly_limit / 100;
+            result.extraUsagePercent = extra.utilization != null
+                ? clamp(extra.utilization)
+                : clamp((extra.used_credits / extra.monthly_limit) * 100);
+            result.extraUsageResetsAt = parseDate(extra.resets_at);
+        }
+        else if (extra.limit_usd != null && extra.limit_usd > 0) {
+            // Pro metered path
+            const spentUsd = extra.spent_usd ?? 0;
+            result.extraUsageSpentUsd = spentUsd;
+            result.extraUsageLimitUsd = extra.limit_usd;
+            // Use API-provided utilization when available; fall back to spent/limit ratio
+            result.extraUsagePercent = extra.utilization != null
+                ? clamp(extra.utilization)
+                : clamp((spentUsd / extra.limit_usd) * 100);
+            result.extraUsageResetsAt = parseDate(extra.resets_at);
+        }
     }
     return result;
 }
 /**
- * Parse z.ai API response into RateLimits
+ * Parse z.ai API response into RateLimits.
+ *
+ * Weekly TOKENS_LIMIT exists only for plans purchased on/after 2026-02-12
+ * (UTC+8); older accounts return only the 5-hour bucket regardless of tier.
+ * Classify by the entry's `unit` field (not nextResetTime) so buckets don't
+ * swap near a weekly reset boundary; fall back to nextResetTime ordering
+ * when `unit` is absent.
  */
 export function parseZaiResponse(response) {
     const limits = response.data?.limits;
     if (!limits || limits.length === 0)
         return null;
-    const tokensLimit = limits.find(l => l.type === 'TOKENS_LIMIT');
+    const allTokensLimits = limits.filter(l => l.type === 'TOKENS_LIMIT');
     const timeLimit = limits.find(l => l.type === 'TIME_LIMIT');
-    if (!tokensLimit && !timeLimit)
+    if (allTokensLimits.length === 0 && !timeLimit)
         return null;
     // Parse nextResetTime (Unix timestamp in milliseconds) to Date
     const parseResetTime = (timestamp) => {
@@ -688,13 +774,44 @@ export function parseZaiResponse(response) {
             return null;
         }
     };
-    return {
-        fiveHourPercent: clamp(tokensLimit?.percentage),
-        fiveHourResetsAt: parseResetTime(tokensLimit?.nextResetTime),
-        // z.ai has no weekly quota; leave weeklyPercent undefined so HUD hides it
+    // Earlier reset wins 5h slot; equal reset, smaller percentage wins
+    const sortByResetTime = (a, b) => {
+        const aTime = a.nextResetTime && a.nextResetTime > 0 ? a.nextResetTime : Infinity;
+        const bTime = b.nextResetTime && b.nextResetTime > 0 ? b.nextResetTime : Infinity;
+        if (aTime !== bTime)
+            return aTime - bTime;
+        return (a.percentage ?? 0) - (b.percentage ?? 0);
+    };
+    const weeklyByUnit = allTokensLimits.find(l => l.unit === ZAI_UNIT_WEEK);
+    let fiveHourBucket;
+    let weeklyBucket;
+    if (weeklyByUnit) {
+        weeklyBucket = weeklyByUnit;
+        fiveHourBucket = allTokensLimits
+            .filter(l => l.unit !== ZAI_UNIT_WEEK)
+            .slice()
+            .sort(sortByResetTime)[0];
+    }
+    else {
+        // Legacy fallback: no unit field → sort all TOKENS_LIMIT by nextResetTime
+        const sorted = allTokensLimits.slice().sort(sortByResetTime);
+        fiveHourBucket = sorted[0];
+        weeklyBucket = sorted[1];
+    }
+    if (allTokensLimits.length > 2 && process.env.OMC_DEBUG) {
+        console.error(`[usage-api] z.ai returned ${allTokensLimits.length} TOKENS_LIMIT entries; using unit-based classification`);
+    }
+    const result = {
+        fiveHourPercent: clamp(fiveHourBucket?.percentage),
+        fiveHourResetsAt: parseResetTime(fiveHourBucket?.nextResetTime),
         monthlyPercent: timeLimit ? clamp(timeLimit.percentage) : undefined,
         monthlyResetsAt: timeLimit ? (parseResetTime(timeLimit.nextResetTime) ?? null) : undefined,
     };
+    if (weeklyBucket) {
+        result.weeklyPercent = clamp(weeklyBucket.percentage);
+        result.weeklyResetsAt = parseResetTime(weeklyBucket.nextResetTime);
+    }
+    return result;
 }
 /**
  * Fetch usage from MiniMax coding plan API
@@ -778,13 +895,14 @@ export function parseMinimaxResponse(response) {
         }
         return null;
     }
-    // Calculate interval usage percentage (avoid division by zero)
+    // MiniMax's "remains" endpoint reports remaining quota, not consumed quota.
+    // Convert remaining-count fields to used percentages for the HUD.
     const intervalTotal = codingModel.current_interval_total_count;
-    const intervalUsed = codingModel.current_interval_usage_count;
+    const intervalUsed = intervalTotal - codingModel.current_interval_usage_count;
     const intervalPercent = intervalTotal > 0 ? (intervalUsed / intervalTotal) * 100 : 0;
-    // Calculate weekly usage percentage
+    // Calculate weekly usage percentage from remaining weekly quota
     const weeklyTotal = codingModel.current_weekly_total_count;
-    const weeklyUsed = codingModel.current_weekly_usage_count;
+    const weeklyUsed = weeklyTotal - codingModel.current_weekly_usage_count;
     const weeklyPercent = weeklyTotal > 0 ? (weeklyUsed / weeklyTotal) * 100 : 0;
     // Parse reset times from Unix ms timestamps
     const parseResetTime = (timestamp) => {
@@ -928,10 +1046,15 @@ export async function getUsage() {
                     }
                 }
                 const accessToken = creds.accessToken;
+                const subscriptionType = creds.subscriptionType;
+                const rateLimitTier = creds.rateLimitTier;
                 return fetchAndCacheUsage({
                     source: 'anthropic',
                     fetchFn: () => fetchUsageFromApi(accessToken),
-                    parseFn: parseUsageResponse,
+                    parseFn: (data) => parseUsageResponse(data, {
+                        subscriptionType,
+                        rateLimitTier,
+                    }),
                     cache,
                     pollIntervalMs,
                 });

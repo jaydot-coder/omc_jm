@@ -18,6 +18,7 @@ import { renderPermission } from "./elements/permission.js";
 import { renderThinking } from "./elements/thinking.js";
 import { renderSession } from "./elements/session.js";
 import { renderTokenUsage } from "./elements/token-usage.js";
+import { renderEnterpriseCost } from "./elements/enterprise-cost.js";
 import { renderPromptTime } from "./elements/prompt-time.js";
 import { renderAutopilot } from "./elements/autopilot.js";
 import { renderCwd } from "./elements/cwd.js";
@@ -37,6 +38,22 @@ import { renderLastTool } from "./elements/last-tool.js";
 const ANSI_REGEX = /\x1b\[[0-9;]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/;
 const PLAIN_SEPARATOR = " | ";
 const DIM_SEPARATOR = dim(PLAIN_SEPARATOR);
+function buildMainElementOrder(elementOrder) {
+    if (!Array.isArray(elementOrder) || elementOrder.length === 0) {
+        return DEFAULT_ELEMENT_ORDER.main;
+    }
+    const known = new Set(DEFAULT_ELEMENT_ORDER.main);
+    const seen = new Set();
+    const configured = elementOrder.filter((name) => {
+        if (!known.has(name) || seen.has(name)) {
+            return false;
+        }
+        seen.add(name);
+        return true;
+    });
+    const remaining = DEFAULT_ELEMENT_ORDER.main.filter((name) => !configured.includes(name));
+    return [...configured, ...remaining];
+}
 /**
  * Truncate a single line to a maximum visual width, preserving ANSI escape codes.
  * When the visible content exceeds maxWidth columns, it is truncated with an ellipsis.
@@ -220,8 +237,20 @@ export async function render(context, config) {
             rendered.set("omcLabel", bold(`[OMC${versionTag}]`));
         }
     }
-    // Rate limits (5h and weekly) - data takes priority over error indicator
-    if (enabledElements.rateLimits && context.rateLimitsResult) {
+    // Determine effective enterprise mode before rendering limits: only real
+    // enterprise accounts replace token-window limits with enterprise cost.
+    const isEnterprise = enabledElements.enterpriseMode !== undefined
+        ? enabledElements.enterpriseMode
+        : ((context.subscriptionType ?? '').toLowerCase() === 'enterprise' ||
+            /claude_zero/i.test(context.rateLimitTier ?? ''));
+    // Rate limits (5h and weekly) - data takes priority over error indicator.
+    // Enterprise cost data only replaces token-window limits for accounts that
+    // are actually enterprise/claude_zero. Anthropic may include zero-dollar
+    // enterprise fields for non-enterprise paid plans; those must still show
+    // normal 5h/wk limits.
+    const enterpriseCostReplacesRateLimits = isEnterprise &&
+        context.rateLimitsResult?.rateLimits?.enterpriseSpentUsd !== undefined;
+    if (enabledElements.rateLimits && context.rateLimitsResult && !enterpriseCostReplacesRateLimits) {
         if (context.rateLimitsResult.rateLimits) {
             const stale = context.rateLimitsResult.stale;
             const limits = enabledElements.useBars
@@ -265,7 +294,20 @@ export async function render(context, config) {
                 rendered.set("session", session);
         }
     }
-    if (enabledElements.showTokens === true) {
+    if (isEnterprise && enabledElements.showEnterpriseCost !== false) {
+        const stale = context.rateLimitsResult?.stale;
+        const cost = renderEnterpriseCost(context.rateLimitsResult?.rateLimits, stale);
+        if (cost) {
+            rendered.set("enterpriseCost", cost);
+        }
+        else if (enabledElements.showTokens === true) {
+            // Enterprise but no cost data — fall back to token usage
+            const tokenUsage = renderTokenUsage(context.lastRequestTokenUsage, context.sessionTotalTokens);
+            if (tokenUsage)
+                rendered.set("tokens", tokenUsage);
+        }
+    }
+    else if (enabledElements.showTokens === true) {
         const tokenUsage = renderTokenUsage(context.lastRequestTokenUsage, context.sessionTotalTokens);
         if (tokenUsage)
             rendered.set("tokens", tokenUsage);
@@ -360,7 +402,9 @@ export async function render(context, config) {
     const safeArray = (v, fallback) => Array.isArray(v) ? v : fallback;
     const effectiveLayout = {
         line1: safeArray(config.layout?.line1, DEFAULT_ELEMENT_ORDER.line1),
-        main: safeArray(config.layout?.main, DEFAULT_ELEMENT_ORDER.main),
+        // `layout.main` remains the advanced authoritative layout control.
+        // `elementOrder` is a narrow convenience alias for the main HUD line only.
+        main: safeArray(config.layout?.main, buildMainElementOrder(config.elementOrder)),
         detail: safeArray(config.layout?.detail, DEFAULT_ELEMENT_ORDER.detail),
     };
     /** Collect inline elements in layout order.

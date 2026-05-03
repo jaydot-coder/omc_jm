@@ -13,10 +13,11 @@
  * ```
  */
 import { pathToFileURL } from "url";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, } from "fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync, } from "fs";
 import { dirname, join } from "path";
 import { resolveToWorktreeRoot, getOmcRoot } from "../lib/worktree-paths.js";
 import { readModeState, writeModeState } from "../lib/mode-state-io.js";
+import { SESSION_END_MODE_STATE_FILES } from "../lib/mode-names.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
 import { readCanonicalTeamStateCandidate } from "./team-canonical-state.js";
@@ -30,8 +31,10 @@ import { compactOmcStartupGuidance, loadConfig } from "../config/loader.js";
 import { activatePromptPrerequisiteState, buildPromptPrerequisiteDenyReason, buildPromptPrerequisiteReminder, clearPromptPrerequisiteState, getPromptPrerequisiteConfig, isPromptPrerequisiteBlockingTool, parsePromptPrerequisiteSections, readPromptPrerequisiteState, recordPromptPrerequisiteProgress, shouldEnforcePromptPrerequisites, } from "./prompt-prerequisites/index.js";
 import { resolveAutopilotPlanPath, resolveOpenQuestionsPlanPath, } from "../config/plan-output.js";
 import { formatAutopilotRuntimeInsight } from "./autopilot/runtime-insight.js";
-import { writeSkillActiveState } from "./skill-state/index.js";
-import { ULTRAWORK_MESSAGE, ULTRATHINK_MESSAGE, SEARCH_MESSAGE, ANALYZE_MESSAGE, TDD_MESSAGE, CODE_REVIEW_MESSAGE, SECURITY_REVIEW_MESSAGE, RALPH_MESSAGE, PROMPT_TRANSLATION_MESSAGE, } from "../installer/hooks.js";
+import { writeSkillActiveState, isCanonicalWorkflowSkill, upsertWorkflowSkillSlot, markWorkflowSkillCompleted, pruneExpiredWorkflowSkillTombstones, readSkillActiveStateNormalized, writeSkillActiveStateCopies, } from "./skill-state/index.js";
+import { parseExplicitWorkflowSlashInvocation } from "./keyword-detector/index.js";
+import { ULTRATHINK_MESSAGE, SEARCH_MESSAGE, ANALYZE_MESSAGE, TDD_MESSAGE, CODE_REVIEW_MESSAGE, SECURITY_REVIEW_MESSAGE, RALPH_MESSAGE, PROMPT_TRANSLATION_MESSAGE, } from "../installer/hooks.js";
+import { getUltraworkMessage } from "./keyword-detector/ultrawork/index.js";
 // Agent dashboard is used in pre/post-tool-use hot path
 import { getAgentDashboard } from "./subagent-tracker/index.js";
 // Session replay recordFileTouch is used in pre-tool-use hot path
@@ -84,12 +87,248 @@ const MODE_CONFIRMATION_SKILL_MAP = {
     autopilot: ["autopilot"],
     ralplan: ["ralplan"],
 };
+const SESSION_START_CONTEXT_BUDGET = 6000;
+const SESSION_START_OMISSION_NOTICE = '[Additional SessionStart context omitted to preserve the 6000-character aggregate budget.]';
+const SESSION_STARTED_MARKER_FILE = "session-started.json";
+const LINUX_BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id";
+function compactBudgetedText(text, maxChars) {
+    const notice = "\n...[truncated to preserve SessionStart context budget]";
+    if (!text || text.length <= maxChars)
+        return text || "";
+    if (maxChars <= notice.length)
+        return notice.slice(0, Math.max(0, maxChars));
+    return `${text.slice(0, maxChars - notice.length).trimEnd()}${notice}`;
+}
+function buildSessionStartAdditionalContext(messages) {
+    if (messages.length === 0)
+        return "";
+    const priorityOrder = [
+        /\[MODEL ROUTING OVERRIDE/,
+        /\[AUTOPILOT MODE RESTORED\]/,
+        /\[ULTRAWORK MODE RESTORED\]/,
+        /\[RALPLAN MODE RESTORED\]/,
+        /\[TEAM MODE RESTORED\]/,
+        /\[ROOT AGENTS\.md LOADED\]/,
+        /\[PENDING TASKS DETECTED\]/,
+    ];
+    const ordered = messages
+        .map((message, index) => {
+        const priority = priorityOrder.findIndex((pattern) => pattern.test(message));
+        return { message, index, priority: priority === -1 ? priorityOrder.length + index : priority };
+    })
+        .sort((a, b) => a.priority - b.priority || a.index - b.index)
+        .map((entry) => entry.message);
+    let used = 0;
+    const selected = [];
+    for (const message of ordered) {
+        const separatorLength = selected.length > 0 ? 1 : 0;
+        if (used + separatorLength + message.length > SESSION_START_CONTEXT_BUDGET) {
+            const remainingBudget = SESSION_START_CONTEXT_BUDGET - used - separatorLength;
+            if (remainingBudget > 0) {
+                selected.push(remainingBudget > 120
+                    ? compactBudgetedText(message, remainingBudget)
+                    : compactBudgetedText(SESSION_START_OMISSION_NOTICE, remainingBudget));
+            }
+            break;
+        }
+        selected.push(message);
+        used += separatorLength + message.length;
+    }
+    return selected.join("\n");
+}
+function readLinuxBootId() {
+    try {
+        if (!existsSync(LINUX_BOOT_ID_PATH))
+            return undefined;
+        const bootId = readFileSync(LINUX_BOOT_ID_PATH, "utf-8").trim();
+        return bootId.length > 0 ? bootId : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function sessionStateDir(directory, sessionId) {
+    return join(getOmcRoot(directory), "state", "sessions", sessionId);
+}
+function sessionStartedMarkerPath(directory, sessionId) {
+    return join(sessionStateDir(directory, sessionId), SESSION_STARTED_MARKER_FILE);
+}
+function readJsonObject(filePath) {
+    try {
+        if (!existsSync(filePath))
+            return null;
+        const parsed = JSON.parse(readFileSync(filePath, "utf-8"));
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? parsed
+            : null;
+    }
+    catch {
+        return null;
+    }
+}
+function writeSessionStartedMarker(directory, sessionId) {
+    if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId))
+        return;
+    try {
+        const dir = sessionStateDir(directory, sessionId);
+        mkdirSync(dir, { recursive: true });
+        const marker = {
+            session_id: sessionId,
+            started_at: new Date().toISOString(),
+            cwd: directory,
+            pid: process.pid,
+            // Do not persist process.ppid here: installed hooks run through
+            // scripts/run.cjs, whose short-lived process exits as soon as this
+            // hook returns. Treating that runner PID as owner liveness caused
+            // later SessionStart hooks to falsely clean live session state.
+            boot_id: readLinuxBootId(),
+        };
+        writeFileSync(sessionStartedMarkerPath(directory, sessionId), JSON.stringify(marker, null, 2), {
+            encoding: "utf-8",
+            mode: 0o600,
+        });
+    }
+    catch {
+        // SessionStart markers are best-effort and must never block startup.
+    }
+}
+function removeSessionStartedMarker(directory, sessionId) {
+    if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId))
+        return;
+    try {
+        const markerPath = sessionStartedMarkerPath(directory, sessionId);
+        if (existsSync(markerPath)) {
+            unlinkSync(markerPath);
+        }
+    }
+    catch {
+        // Best-effort marker cleanup only.
+    }
+}
+function hasSessionEndSummary(directory, sessionId) {
+    return existsSync(join(getOmcRoot(directory), "sessions", `${sessionId}.json`));
+}
+function cleanupSessionModeStateFiles(directory, sessionId) {
+    const dir = sessionStateDir(directory, sessionId);
+    for (const { file } of SESSION_END_MODE_STATE_FILES) {
+        const filePath = join(dir, file);
+        const state = readJsonObject(filePath);
+        // SessionStart reconciliation is intentionally narrower than SessionEnd:
+        // only remove files inside the explicit stale session directory. Do not
+        // touch legacy/global state, even if it is unowned or shares a mode name.
+        if (state?.active === true || file === "skill-active-state.json") {
+            try {
+                unlinkSync(filePath);
+            }
+            catch {
+                // Leave files in place when deletion fails.
+            }
+        }
+    }
+}
+function cleanupMissionStateForSession(directory, sessionId) {
+    const missionStatePath = join(getOmcRoot(directory), "state", "mission-state.json");
+    const parsed = readJsonObject(missionStatePath);
+    if (!Array.isArray(parsed?.missions))
+        return;
+    const before = parsed.missions.length;
+    parsed.missions = parsed.missions.filter((mission) => {
+        if (mission.source !== "session")
+            return true;
+        const missionId = typeof mission.id === "string" ? mission.id : "";
+        return !missionId.includes(sessionId);
+    });
+    if (parsed.missions.length === before)
+        return;
+    try {
+        parsed.updatedAt = new Date().toISOString();
+        writeFileSync(missionStatePath, JSON.stringify(parsed, null, 2));
+    }
+    catch {
+        // Best-effort cleanup only.
+    }
+}
+/**
+ * Return true only when SessionStart has durable abandonment evidence.
+ *
+ * Claude Code SessionStart input currently provides session metadata such as
+ * session_id, transcript_path, cwd, source, model, and agent_type, but no
+ * stable owner process for the interactive session. In installed OMC hooks the
+ * immediate hook parent belongs to scripts/run.cjs and is intentionally
+ * short-lived, so same-boot PID liveness checks are not reliable here. SessionEnd
+ * remains the primary same-boot cleanup path; SessionStart only reconciles
+ * durable leftovers, such as markers from a previous OS boot.
+ */
+function hasDurableAbandonmentEvidence(marker) {
+    const storedBootId = typeof marker.boot_id === "string" ? marker.boot_id : undefined;
+    const currentBootId = readLinuxBootId();
+    if (storedBootId && currentBootId && storedBootId !== currentBootId) {
+        return true;
+    }
+    // Same-boot hard-kill cleanup requires a durable owner signal. Claude Code
+    // does not currently provide one to hooks, so keep active state rather than
+    // guessing from hook-runner process ancestry or transcript metadata.
+    return false;
+}
+async function reconcileAbandonedSessionStarts(directory, currentSessionId) {
+    const sessionsDir = join(getOmcRoot(directory), "state", "sessions");
+    if (!existsSync(sessionsDir))
+        return;
+    let entries;
+    try {
+        entries = readdirSync(sessionsDir);
+    }
+    catch {
+        return;
+    }
+    for (const sessionId of entries) {
+        if (!SAFE_SESSION_ID_PATTERN.test(sessionId) || sessionId === currentSessionId)
+            continue;
+        const markerPath = sessionStartedMarkerPath(directory, sessionId);
+        const marker = readJsonObject(markerPath);
+        if (!marker)
+            continue;
+        // Explicit ownership only: the marker must belong to the session directory.
+        if (marker.session_id !== sessionId)
+            continue;
+        // If SessionEnd already wrote its summary, only remove the leftover marker.
+        if (hasSessionEndSummary(directory, sessionId)) {
+            removeSessionStartedMarker(directory, sessionId);
+            continue;
+        }
+        if (!hasDurableAbandonmentEvidence(marker))
+            continue;
+        // Deliberately narrow: clear only OMC session-scoped mode/mission state.
+        // Do not call team runtime shutdown here; SessionStart must not kill tmux PIDs.
+        cleanupSessionModeStateFiles(directory, sessionId);
+        cleanupMissionStateForSession(directory, sessionId);
+        removeSessionStartedMarker(directory, sessionId);
+        try {
+            const remaining = readdirSync(sessionStateDir(directory, sessionId));
+            if (remaining.length === 0) {
+                rmdirSync(sessionStateDir(directory, sessionId));
+            }
+        }
+        catch {
+            // Leave non-empty/unreadable directories untouched.
+        }
+    }
+}
 function getExtraField(input, key) {
     return input[key];
 }
 function getHookToolUseId(input) {
     const value = getExtraField(input, "tool_use_id");
     return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+function getHookContextString(input, ...keys) {
+    for (const key of keys) {
+        const value = getExtraField(input, key);
+        if (typeof value === "string" && value.trim().length > 0) {
+            return value.trim();
+        }
+    }
+    return undefined;
 }
 function extractAsyncAgentId(toolOutput) {
     if (typeof toolOutput !== "string") {
@@ -232,6 +471,78 @@ function deactivateRalplanState(directory, sessionId) {
             ? state.deactivated_reason
             : "skill_completed",
     }, directory, sessionId);
+}
+function seedRalplanStartupState(directory, sessionId) {
+    const existingState = readModeState("ralplan", directory, sessionId);
+    if (existingState?.active === true) {
+        if (existingState.awaiting_confirmation === true) {
+            markModeAwaitingConfirmation(directory, sessionId, "ralplan");
+        }
+        return;
+    }
+    activateRalplanState(directory, sessionId);
+    markModeAwaitingConfirmation(directory, sessionId, "ralplan");
+}
+async function seedAutopilotStartupState(directory, prompt, sessionId) {
+    const { readAutopilotState, writeAutopilotState, DEFAULT_CONFIG } = await import("./autopilot/index.js");
+    const existingState = readAutopilotState(directory, sessionId);
+    const existingAutopilotRecord = existingState;
+    if (existingState?.active === true) {
+        if (existingAutopilotRecord?.awaiting_confirmation === true) {
+            markModeAwaitingConfirmation(directory, sessionId, "autopilot");
+        }
+        return;
+    }
+    const now = new Date().toISOString();
+    const wrote = writeAutopilotState(directory, {
+        active: true,
+        phase: "expansion",
+        iteration: 1,
+        max_iterations: DEFAULT_CONFIG.maxIterations ?? 10,
+        originalIdea: prompt,
+        expansion: {
+            analyst_complete: false,
+            architect_complete: false,
+            spec_path: null,
+            requirements_summary: "",
+            tech_stack: [],
+        },
+        planning: {
+            plan_path: null,
+            architect_iterations: 0,
+            approved: false,
+        },
+        execution: {
+            ralph_iterations: 0,
+            ultrawork_active: false,
+            tasks_completed: 0,
+            tasks_total: 0,
+            files_created: [],
+            files_modified: [],
+        },
+        qa: {
+            ultraqa_cycles: 0,
+            build_status: "pending",
+            lint_status: "pending",
+            test_status: "pending",
+        },
+        validation: {
+            architects_spawned: 0,
+            verdicts: [],
+            all_approved: false,
+            validation_rounds: 0,
+        },
+        started_at: now,
+        completed_at: null,
+        phase_durations: {},
+        total_agents_spawned: 0,
+        wisdom_entries: 0,
+        session_id: sessionId,
+        project_path: directory,
+    }, sessionId);
+    if (wrote) {
+        markModeAwaitingConfirmation(directory, sessionId, "autopilot");
+    }
 }
 function readTeamStagedState(directory, sessionId) {
     const stateDir = join(getOmcRoot(directory), "state");
@@ -499,8 +810,8 @@ function getPromptText(input) {
     }
     return "";
 }
-function isExplicitRalplanSlashInvocation(promptText) {
-    return /^\s*\/(?:oh-my-claudecode:)?ralplan(?:\s|$)/i.test(promptText);
+function isExplicitAskSlashInvocation(promptText) {
+    return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini)\b/i.test(promptText);
 }
 function activateRalplanStartupState(directory, sessionId) {
     const now = new Date().toISOString();
@@ -513,6 +824,136 @@ function activateRalplanStartupState(directory, sessionId) {
         awaiting_confirmation_set_at: now,
         last_checked_at: now,
     }, directory, sessionId);
+}
+/**
+ * Resolve the on-disk path of the mode-specific state file for a workflow
+ * skill. Returns the session-scoped path when a session id is available, else
+ * the root path. Used to persist `mode_state_path` on the workflow slot so
+ * downstream consumers can locate the mode payload.
+ */
+function resolveWorkflowSlotModeStatePath(directory, skillName, sessionId) {
+    const paths = getModeStatePaths(directory, skillName, sessionId);
+    return paths[0] ?? "";
+}
+/**
+ * Seed (or refresh) a canonical workflow-slot entry in the dual-copy ledger
+ * via the only sanctioned helper, `writeSkillActiveStateCopies()`. Returns
+ * `true` when at least one copy was written, `false` on best-effort failure.
+ */
+function seedWorkflowSlotForSkill(directory, skillName, sessionId, source, parentSkill) {
+    if (!isCanonicalWorkflowSkill(skillName))
+        return false;
+    const normalized = skillName.toLowerCase().replace(/^oh-my-claudecode:/, "");
+    try {
+        const current = readSkillActiveStateNormalized(directory, sessionId);
+        const pruned = pruneExpiredWorkflowSkillTombstones(current);
+        // Resolve mode-state file pointers eagerly so downstream readers can
+        // locate the mode payload without re-deriving the path.
+        const rootStatePath = resolveStatePathSafe("skill-active", directory);
+        const sessionStatePath = sessionId
+            ? resolveSessionStatePathSafe("skill-active", sessionId, directory)
+            : "";
+        const modeStatePath = resolveWorkflowSlotModeStatePath(directory, normalized, sessionId);
+        const slotData = {
+            session_id: sessionId ?? "",
+            mode_state_path: modeStatePath,
+            initialized_mode: normalized,
+            initialized_state_path: rootStatePath,
+            initialized_session_state_path: sessionStatePath,
+            source,
+        };
+        if (parentSkill !== undefined) {
+            slotData.parent_skill = parentSkill;
+        }
+        const next = upsertWorkflowSkillSlot(pruned, normalized, slotData);
+        return writeSkillActiveStateCopies(directory, next, sessionId);
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * Idempotently confirm a workflow slot — refreshes `last_confirmed_at` when
+ * the slot is live. No-op when the slot is missing or already tombstoned.
+ */
+function confirmWorkflowSlot(directory, skillName, sessionId) {
+    if (!isCanonicalWorkflowSkill(skillName))
+        return false;
+    const normalized = skillName.toLowerCase().replace(/^oh-my-claudecode:/, "");
+    try {
+        const current = readSkillActiveStateNormalized(directory, sessionId);
+        const slot = current.active_skills[normalized];
+        if (!slot || slot.completed_at)
+            return false;
+        const next = upsertWorkflowSkillSlot(current, normalized, {
+            last_confirmed_at: new Date().toISOString(),
+        });
+        return writeSkillActiveStateCopies(directory, next, sessionId);
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * Soft-tombstone a workflow slot on completion. The slot is retained until
+ * the TTL pruner removes it, so late-arriving stop hooks see consistent
+ * state.
+ */
+function tombstoneWorkflowSlot(directory, skillName, sessionId) {
+    if (!isCanonicalWorkflowSkill(skillName))
+        return false;
+    const normalized = skillName.toLowerCase().replace(/^oh-my-claudecode:/, "");
+    try {
+        const current = readSkillActiveStateNormalized(directory, sessionId);
+        if (!current.active_skills[normalized])
+            return false;
+        const next = markWorkflowSkillCompleted(current, normalized);
+        return writeSkillActiveStateCopies(directory, next, sessionId);
+    }
+    catch {
+        return false;
+    }
+}
+function resolveStatePathSafe(stateName, directory) {
+    try {
+        // Lazy resolve to avoid a circular import; same module is imported in
+        // skill-state via the mode-paths registry.
+        return join(getOmcRoot(directory), "state", `${stateName}-state.json`);
+    }
+    catch {
+        return "";
+    }
+}
+function resolveSessionStatePathSafe(stateName, sessionId, directory) {
+    try {
+        return join(getOmcRoot(directory), "state", "sessions", sessionId, `${stateName}-state.json`);
+    }
+    catch {
+        return "";
+    }
+}
+/**
+ * Mode-specific seeding entrypoints invoked alongside the workflow slot when
+ * the user issues an explicit slash command. Each branch is a no-op when the
+ * mode does not require pre-skill state (e.g. `team`, where the team skill
+ * itself owns initial state via worker spawning).
+ */
+async function seedModeStateForExplicitWorkflowSlash(skill, directory, promptText, sessionId) {
+    switch (skill) {
+        case "ralplan":
+            activateRalplanStartupState(directory, sessionId);
+            return;
+        case "autopilot":
+            await seedAutopilotStartupState(directory, promptText, sessionId);
+            return;
+        default:
+            // ralph / ultrawork / team / ultraqa / deep-interview / self-improve
+            // own their state activation inside their own Skill PostToolUse handlers.
+            // Pre-Skill seeding for these would clobber existing in-flight state
+            // (e.g. nested `autopilot → ralph`); the workflow slot alone is enough
+            // to keep stop-hook enforcement from premature termination.
+            return;
+    }
 }
 /**
  * Process keyword detection hook
@@ -529,23 +970,43 @@ async function processKeywordDetector(input) {
     if (!promptText) {
         return { continue: true };
     }
+    // `/ask <provider> ...` delegates the remainder of the prompt to an
+    // external advisor. Do not interpret magic keywords inside that payload as
+    // instructions for the current Claude Code session.
+    if (isExplicitAskSlashInvocation(promptText)) {
+        return { continue: true };
+    }
     // Remove code blocks to prevent false positives
     const cleanedText = removeCodeBlocks(promptText);
     const sessionId = input.sessionId;
     const directory = resolveToWorktreeRoot(input.directory);
     const messages = [];
-    const explicitRalplanSlashInvocation = isExplicitRalplanSlashInvocation(promptText);
-    if (explicitRalplanSlashInvocation) {
-        activateRalplanStartupState(directory, sessionId);
-        return {
-            continue: true,
-            hookSpecificOutput: {
-                hookEventName: "UserPromptSubmit",
-                additionalContext: `[RALPLAN INIT] Explicit /ralplan invoke detected during UserPromptSubmit.\n` +
-                    `ralplan state is armed for startup and marked awaiting confirmation, so the stop hook will not block this initialization path.\n` +
-                    `Proceed immediately with the consensus planning workflow for:\n${promptText}`,
-            },
-        };
+    // Unified explicit slash invocation handler — covers all 8 canonical
+    // workflow skills (autopilot, ralph, team, ultrawork, ultraqa,
+    // deep-interview, ralplan, self-improve). Seeds the workflow slot via the
+    // sanctioned dual-copy helper BEFORE the Skill tool fires, and seeds the
+    // mode-specific state file when the mode requires pre-Skill state. The
+    // ralplan path additionally returns the legacy [RALPLAN INIT] context
+    // injection so existing routing tests remain green.
+    const explicitSlash = parseExplicitWorkflowSlashInvocation(promptText);
+    if (explicitSlash) {
+        seedWorkflowSlotForSkill(directory, explicitSlash.skill, sessionId, "prompt-submit:explicit-slash");
+        await seedModeStateForExplicitWorkflowSlash(explicitSlash.skill, directory, promptText, sessionId);
+        if (explicitSlash.skill === "ralplan") {
+            return {
+                continue: true,
+                hookSpecificOutput: {
+                    hookEventName: "UserPromptSubmit",
+                    additionalContext: `[RALPLAN INIT] Explicit /ralplan invoke detected during UserPromptSubmit.\n` +
+                        `ralplan state is armed for startup and marked awaiting confirmation, so the stop hook will not block this initialization path.\n` +
+                        `Proceed immediately with the consensus planning workflow for:\n${promptText}`,
+                },
+            };
+        }
+        // For non-ralplan workflow slash invocations, fall through so the regular
+        // keyword pipeline still emits the mode message constants and routes
+        // through the normal activation path. The workflow slot is already armed
+        // so the stop-hook will treat the upcoming Skill invocation as authorized.
     }
     // Record prompt submission time in HUD state
     try {
@@ -662,7 +1123,7 @@ async function processKeywordDetector(input) {
                 if (activated) {
                     markModeAwaitingConfirmation(directory, sessionId, 'ultrawork');
                 }
-                messages.push(ULTRAWORK_MESSAGE);
+                messages.push(getUltraworkMessage(getHookContextString(input, "agentName", "agent_name"), getHookContextString(input, "model", "modelId", "model_id")));
                 break;
             }
             case "ultrathink":
@@ -689,6 +1150,12 @@ async function processKeywordDetector(input) {
             case "autopilot":
             case "ralplan":
             case "deep-interview":
+                if (keywordType === "autopilot") {
+                    await seedAutopilotStartupState(directory, cleanedText, sessionId);
+                }
+                else if (keywordType === "ralplan") {
+                    seedRalplanStartupState(directory, sessionId);
+                }
                 messages.push(`[MODE: ${keywordType.toUpperCase()}] Skill invocation handled by UserPromptSubmit hook.`);
                 break;
             case "codex":
@@ -857,6 +1324,8 @@ When team verification passes or cancel is requested, allow terminal cleanup beh
 async function processSessionStart(input) {
     const sessionId = input.sessionId;
     const directory = resolveToWorktreeRoot(input.directory);
+    writeSessionStartedMarker(directory, sessionId);
+    await reconcileAbandonedSessionStarts(directory, sessionId);
     // Lazy-load session-start dependencies
     const { initSilentAutoUpdate } = await import("../features/auto-update.js");
     const { readAutopilotState } = await import("./autopilot/index.js");
@@ -909,7 +1378,7 @@ async function processSessionStart(input) {
         // Non-blocking: codebase map failure must never break session start
     }
     // Check for active autopilot state - only restore if it belongs to this session
-    const autopilotState = readAutopilotState(directory);
+    const autopilotState = readAutopilotState(directory, sessionId);
     if (autopilotState?.active && autopilotState.session_id === sessionId) {
         messages.push(`<session-restore>
 
@@ -928,7 +1397,7 @@ Treat this as prior-session context only. Prioritize the user's newest request, 
 `);
     }
     // Check for active ultrawork state - only restore if it belongs to this session
-    const ultraworkState = readUltraworkState(directory);
+    const ultraworkState = readUltraworkState(directory, sessionId);
     if (ultraworkState?.active && ultraworkState.session_id === sessionId) {
         messages.push(`<session-restore>
 
@@ -938,6 +1407,34 @@ You have an active ultrawork session from ${ultraworkState.started_at}.
 Original task: ${ultraworkState.original_prompt}
 
 Treat this as prior-session context only. Prioritize the user's newest request, and resume ultrawork only if the user explicitly asks to continue it.
+
+</session-restore>
+
+---
+
+`);
+    }
+    const ralplanState = readModeState("ralplan", directory, sessionId);
+    if (ralplanState?.active === true && ralplanState.session_id === sessionId) {
+        const ralplanPhase = typeof ralplanState.current_phase === "string"
+            ? ralplanState.current_phase
+            : typeof ralplanState.phase === "string"
+                ? ralplanState.phase
+                : typeof ralplanState.status === "string"
+                    ? ralplanState.status
+                    : "ralplan";
+        const restoreStatus = ralplanState.awaiting_confirmation === true
+            ? "awaiting skill confirmation"
+            : "active";
+        messages.push(`<session-restore>
+
+[RALPLAN MODE RESTORED]
+
+You have an active ralplan consensus planning session from ${ralplanState.started_at ?? "an earlier turn"}.
+Current phase: ${ralplanPhase}
+Status: ${restoreStatus}
+
+Treat this as prior-session context only. Prioritize the user's newest request, and resume ralplan only if the user explicitly asks to continue it.
 
 </session-restore>
 
@@ -1053,7 +1550,7 @@ The CLAUDE.md instruction "Pass model on Task calls: haiku, sonnet, opus" does N
     if (messages.length > 0) {
         return {
             continue: true,
-            message: messages.join("\n"),
+            message: buildSessionStartAdditionalContext(messages),
         };
     }
     return { continue: true };
@@ -1273,6 +1770,16 @@ function processPreToolUse(input) {
                 if (isConsensusPlanningSkillInvocation(skillName, input.toolInput)) {
                     activateRalplanState(directory, input.sessionId);
                 }
+                // Workflow-slot ledger: when the Skill tool is invoked for one of the
+                // 8 canonical workflow skills, ensure the slot is present and freshly
+                // confirmed. Seed first (idempotent — preserves existing fields when
+                // the slot was already armed during UserPromptSubmit), then refresh
+                // `last_confirmed_at` so stop-hook reconciliation can distinguish a
+                // truly idle workflow from an in-flight one.
+                if (isCanonicalWorkflowSkill(skillName)) {
+                    seedWorkflowSlotForSkill(directory, skillName, input.sessionId, "pre-tool:skill");
+                    confirmWorkflowSlot(directory, skillName, input.sessionId);
+                }
             }
             catch {
                 // Skill-state/state-sync writes are best-effort; don't fail the hook on error.
@@ -1449,6 +1956,13 @@ async function processPostToolUse(input) {
             .replace(/^oh-my-claudecode:/, "");
         if (!currentState || !currentState.active || currentState.skill_name === completingSkill) {
             clearSkillActiveState(directory, input.sessionId);
+        }
+        // Workflow-slot ledger: tombstone the canonical workflow slot when its
+        // Skill invocation completes. Soft-tombstoning (rather than hard delete)
+        // preserves the slot until the TTL pruner removes it — late-arriving
+        // stop hooks see consistent state instead of a missing slot.
+        if (skillName && isCanonicalWorkflowSkill(skillName)) {
+            tombstoneWorkflowSlot(directory, skillName, input.sessionId);
         }
         if (isConsensusPlanningSkillInvocation(skillName, input.toolInput)) {
             deactivateRalplanState(directory, input.sessionId);

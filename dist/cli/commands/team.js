@@ -8,12 +8,14 @@
  *   omc team api <operation> --input '...'  Worker CLI API
  */
 import { TEAM_API_OPERATIONS, resolveTeamApiOperation, executeTeamApiOperation, } from '../../team/api-interop.js';
+import { loadConfig } from '../../config/loader.js';
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
 const MIN_WORKER_COUNT = 1;
 const MAX_WORKER_COUNT = 20;
 const VALID_TEAM_CLI_AGENT_TYPES = new Set(['claude', 'codex', 'gemini']);
+const DEFAULT_TEAM_CLI_AGENT_TYPE = 'claude';
 const TEAM_HELP = `
-Usage: omc team [N:agent-type[:role]] [--new-window] "<task description>"
+Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] "<task description>"
        omc team status <team-name>
        omc team shutdown <team-name> [--force]
        omc team api <operation> [--input <json>] [--json]
@@ -29,8 +31,17 @@ Examples:
   omc team shutdown fix-failing-tests
   omc team api send-message --input '{"team_name":"my-team","from_worker":"worker-1","to_worker":"leader-fixed","body":"ACK"}' --json
 
+Worktrees (opt-in): set team.ops.worktreeMode or OMC_TEAM_WORKTREE_MODE=detached|branch to launch workers from .omc/team/<team>/worktrees/<worker>. Status includes workspace/worktree metadata.
+
+Auto-merge (v2-only):
+  --auto-merge          Enable per-commit auto-merge to leader and auto-rebase fanout.
+                        Each worker runs in a dedicated git worktree on omc-team/{team}/{worker}.
+                        Bursts of rapid worker commits coalesce to a single merge of HEAD.
+                        Requires OMC_RUNTIME_V2=1. Leader branch must not be 'main' or 'master'.
+                        Equivalent to OMC_TEAMS_AUTO_MERGE=1.
+
 Roles (optional): architect, executor, planner, analyst, critic, debugger, verifier,
-  code-reviewer, security-reviewer, test-engineer, debugger, designer, writer, scientist
+  code-reviewer, security-reviewer, test-engineer, designer, writer, scientist
 `;
 const TEAM_API_HELP = `
 Usage: omc team api <operation> [--input <json>] [--json]
@@ -81,7 +92,7 @@ const TEAM_API_OPERATION_OPTIONAL_FIELDS = {
     'read-shutdown-ack': ['min_updated_at'],
     'write-worker-identity': [
         'assigned_tasks', 'pid', 'pane_id', 'working_dir',
-        'worktree_path', 'worktree_branch', 'worktree_detached', 'team_state_root',
+        'worktree_repo_root', 'worktree_path', 'worktree_branch', 'worktree_detached', 'worktree_created', 'team_state_root',
     ],
     'append-event': ['task_id', 'message_id', 'reason'],
     'write-task-approval': ['required'],
@@ -237,13 +248,17 @@ function normalizeWorkerSpecSegment(match) {
     return { count, agentType: 'claude', role: token };
 }
 /** @internal Exported for testing */
-export function parseTeamArgs(tokens) {
+export function parseTeamArgs(tokens, defaultAgentType = 'claude') {
     const args = [...tokens];
     let workerCount = 3;
     let agentTypes = [];
     let workerSpecs = [];
     let json = false;
     let newWindow = false;
+    let autoMerge = process.env.OMC_TEAMS_AUTO_MERGE === '1';
+    const normalizedDefaultAgentType = VALID_TEAM_CLI_AGENT_TYPES.has(defaultAgentType)
+        ? defaultAgentType
+        : DEFAULT_TEAM_CLI_AGENT_TYPE;
     // Extract supported flags before parsing positional args
     const filteredArgs = [];
     for (const arg of args) {
@@ -252,6 +267,9 @@ export function parseTeamArgs(tokens) {
         }
         else if (arg === '--new-window') {
             newWindow = true;
+        }
+        else if (arg === '--auto-merge') {
+            autoMerge = true;
         }
         else {
             filteredArgs.push(arg);
@@ -309,17 +327,17 @@ export function parseTeamArgs(tokens) {
             filteredArgs.shift();
         }
     }
-    // Default: 3 claude workers if no spec matched
+    // Default: 3 workers with configured default agent type (falls back to claude)
     if (agentTypes.length === 0) {
-        agentTypes = Array.from({ length: workerCount }, () => 'claude');
-        workerSpecs = Array.from({ length: workerCount }, () => ({ agentType: 'claude' }));
+        agentTypes = Array.from({ length: workerCount }, () => normalizedDefaultAgentType);
+        workerSpecs = Array.from({ length: workerCount }, () => ({ agentType: normalizedDefaultAgentType }));
     }
     const task = filteredArgs.join(' ').trim();
     if (!task) {
         throw new Error('Usage: omc team [N:agent-type] "<task description>"');
     }
     const teamName = slugifyTask(task);
-    return { workerCount, agentTypes, workerSpecs, role, task, teamName, json, newWindow };
+    return { workerCount, agentTypes, workerSpecs, role, task, teamName, json, newWindow, autoMerge };
 }
 export function buildStartupTasks(parsed) {
     return Array.from({ length: parsed.workerCount }, (_, index) => {
@@ -501,6 +519,7 @@ async function handleTeamStart(parsed, cwd) {
             newWindow: parsed.newWindow,
             workerRoles: parsed.workerSpecs.map((spec) => spec.role ?? spec.agentType),
             ...(rolePrompt ? { roleName: parsed.role, rolePrompt } : {}),
+            ...(parsed.autoMerge ? { autoMerge: true } : {}),
         });
         const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');
         if (parsed.json) {
@@ -591,8 +610,14 @@ async function handleTeamStatus(teamName, cwd) {
             },
         });
         const latestLeaderNudge = (await readTeamEventsByType(teamName, 'team_leader_nudge', cwd)).at(-1);
+        const { readTeamConfig } = await import('../../team/monitor.js');
+        const config = await readTeamConfig(teamName, cwd);
         console.log(`team=${snapshot.teamName} phase=${snapshot.phase}`);
+        console.log(`workspace_mode=${config?.workspace_mode ?? 'single'} worktree_mode=${config?.worktree_mode ?? 'disabled'} team_state_root=${config?.team_state_root ?? 'n/a'}`);
         console.log(`workers: total=${snapshot.workers.length}`);
+        for (const worker of config?.workers ?? []) {
+            console.log(`worker=${worker.name} working_dir=${worker.working_dir ?? 'n/a'} worktree_repo_root=${worker.worktree_repo_root ?? 'n/a'} worktree_path=${worker.worktree_path ?? 'n/a'} worktree_branch=${worker.worktree_branch ?? 'n/a'} worktree_detached=${String(worker.worktree_detached ?? false)} worktree_created=${String(worker.worktree_created ?? false)}`);
+        }
         console.log(`tasks: total=${snapshot.tasks.total} pending=${snapshot.tasks.pending} blocked=${snapshot.tasks.blocked} in_progress=${snapshot.tasks.in_progress} completed=${snapshot.tasks.completed} failed=${snapshot.tasks.failed}`);
         console.log(`leader_next_action=${leaderGuidance.nextAction}`);
         console.log(`leader_guidance=${leaderGuidance.message}`);
@@ -740,7 +765,10 @@ export async function teamCommand(args) {
     }
     // Default: omc team [N:agent-type] "task" -> Start team
     try {
-        const parsed = parseTeamArgs(args);
+        // Honor team.ops.defaultAgentType when user hasn't supplied N:agent-type.
+        const cfg = loadConfig();
+        const defaultAgentType = cfg.team?.ops?.defaultAgentType ?? DEFAULT_TEAM_CLI_AGENT_TYPE;
+        const parsed = parseTeamArgs(args, defaultAgentType);
         await handleTeamStart(parsed, cwd);
     }
     catch (error) {
